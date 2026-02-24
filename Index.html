@@ -1,0 +1,291 @@
+<!doctype html>
+<html>
+<head>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Fourier Epicycles — Mobile Demo</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.6.0/p5.min.js"></script>
+  <style>
+    body { margin:0; font-family: Arial, sans-serif; -webkit-user-select:none; }
+    #ui { position:fixed; left:8px; top:8px; z-index:10; background:rgba(255,255,255,0.9); padding:6px; border-radius:8px; }
+    button { margin:4px 4px 0 0; padding:8px 10px; font-size:14px; }
+    label { font-size:13px; display:block; margin-top:6px; }
+    input[type=range] { width:120px; }
+  </style>
+</head>
+<body>
+  <div id="ui">
+    <button id="btnToggle">Compute & Animate</button>
+    <button id="btnClear">Clear</button>
+    <label>Speed <input id="speed" type="range" min="0.2" max="5" step="0.1" value="1"></label>
+    <label>Mode: <select id="mode"><option value="draw">Draw (finger)</option><option value="upload">Upload image (edge)</option></select></label>
+    <input id="imgInput" type="file" accept="image/*" style="display:none"/>
+    <div style="font-size:12px;margin-top:6px">Tip: Draw a single outline with one stroke.</div>
+  </div>
+
+<script>
+let drawing = [];
+let path = [];
+let fourier = [];
+let time = 0;
+let state = 'drawing'; // drawing | animating
+let N = 200;
+let speedControl;
+let canvasCenter;
+let showCircles = true;
+
+function setup(){
+  createCanvas(windowWidth, windowHeight);
+  canvasCenter = createVector(width/2, height/2);
+  background(255);
+  const btn = select('#btnToggle');
+  btn.mousePressed(toggleAnim);
+  select('#btnClear').mousePressed(clearAll);
+  select('#mode').changed(modeChanged);
+  select('#imgInput').elt.onchange = handleImageUpload;
+  speedControl = select('#speed');
+  strokeWeight(2);
+  frameRate(60);
+  textSize(12);
+  fill(0);
+  noFill();
+}
+
+function windowResized(){ resizeCanvas(windowWidth, windowHeight); canvasCenter.set(width/2, height/2); redrawBackground(); }
+
+function redrawBackground(){ background(255); }
+
+function draw(){
+  background(255);
+
+  if(state === 'drawing'){
+    // draw current stroke
+    stroke(0);
+    noFill();
+    beginShape();
+    for(let p of drawing) vertex(p.x, p.y);
+    endShape();
+    drawInstructions();
+  } else if(state === 'animating'){
+    // animate epicycles
+    let vx = canvasCenter.x;
+    let vy = canvasCenter.y - 50; // slightly up
+    // draw epicycles
+    for(let i=0; i<fourier.length; i++){
+      let f = fourier[i];
+      let prevx = vx;
+      let prevy = vy;
+      let radius = f.amp;
+      // rotating vector
+      let angle = f.phase + f.freq * time;
+      vx += radius * Math.cos(angle);
+      vy += radius * Math.sin(angle);
+
+      stroke(150, 150);
+      noFill();
+      if(showCircles){
+        // circle
+        ellipse(prevx, prevy, radius*2, radius*2);
+      }
+      // vector line
+      stroke(0);
+      line(prevx, prevy, vx, vy);
+    }
+
+    // record path point
+    path.unshift(createVector(vx, vy));
+    // draw reconstructed path
+    noFill();
+    stroke(0, 150, 200);
+    beginShape();
+    for(let i=0;i<path.length;i++){
+      vertex(path[i].x, path[i].y);
+    }
+    endShape();
+
+    // advance time
+    let dt = (TWO_PI / fourier.length) * (parseFloat(speedControl.value()) || 1);
+    time += dt;
+    // loop: when one full rotation, reset
+    if(time > TWO_PI) {
+      time = time % TWO_PI;
+      // optionally keep path but here keep building so it looks continuous
+    }
+  }
+}
+
+function drawInstructions(){
+  noStroke();
+  fill(60);
+  text("Draw with finger on the screen. Press 'Compute & Animate' when done.", 12, height - 20);
+  noFill();
+}
+
+function mousePressed(){
+  if(select('#mode').value() === 'draw' && state === 'drawing' && (mouseY > 0)){
+    drawing.push(createVector(mouseX, mouseY));
+  }
+}
+
+function touchStarted(){ mousePressed(); }
+
+function mouseDragged(){
+  if(select('#mode').value() === 'draw' && state === 'drawing'){
+    drawing.push(createVector(mouseX, mouseY));
+  }
+  return false;
+}
+function touchMoved(){
+  mouseDragged();
+  return false;
+}
+
+function mouseReleased(){ /* no-op */ }
+function touchEnded(){ /* no-op */ }
+
+function toggleAnim(){
+  if(state === 'drawing'){
+    if(drawing.length < 20){ alert('Draw more — make a visible single stroke.'); return; }
+    // prepare: resample to N points, compute DFT
+    let sampled = resamplePath(drawing, N);
+    // convert to complex array
+    let complex = sampled.map(p => ({re: p.x - canvasCenter.x, im: p.y - canvasCenter.y}));
+    fourier = dft(complex);
+    // sort by amplitude descending (helps animation)
+    fourier.sort((a,b) => b.amp - a.amp);
+    path = [];
+    time = 0;
+    state = 'animating';
+    select('#btnToggle').html('Stop & Edit');
+  } else {
+    // go back to drawing/edit
+    state = 'drawing';
+    select('#btnToggle').html('Compute & Animate');
+    // keep drawing available to modify — clear path
+    path = [];
+    time = 0;
+  }
+}
+
+function clearAll(){
+  drawing = [];
+  path = [];
+  fourier = [];
+  time = 0;
+  state = 'drawing';
+  select('#btnToggle').html('Compute & Animate');
+  background(255);
+}
+
+function resamplePath(pts, K){
+  // compute total length
+  let dists = [];
+  let total = 0;
+  for(let i=0;i<pts.length-1;i++){
+    let d = p5.Vector.dist(pts[i], pts[i+1]);
+    dists.push(d);
+    total += d;
+  }
+  if(total === 0) return pts.slice(); 
+  let interval = total / K;
+  let res = [];
+  res.push(pts[0].copy());
+  let acc = 0;
+  let i = 0;
+  let cur = pts[0].copy();
+  let distToNext = dists[0] || 0;
+  while(res.length < K && i < pts.length - 1){
+    if(distToNext - acc >= interval - 1e-6){
+      // move along the segment proportionally
+      let t = (interval + acc) / distToNext;
+      let nx = lerp(pts[i].x, pts[i+1].x, t);
+      let ny = lerp(pts[i].y, pts[i+1].y, t);
+      let newp = createVector(nx, ny);
+      res.push(newp);
+      // set up for next
+      pts[i] = newp;
+      distToNext = p5.Vector.dist(pts[i], pts[i+1]);
+      acc = 0;
+    } else {
+      acc += distToNext;
+      i++;
+      if(i >= dists.length) break;
+      distToNext = dists[i];
+    }
+  }
+  // if underfilled, pad by repeating last
+  while(res.length < K){
+    res.push(pts[pts.length-1].copy());
+  }
+  return res;
+}
+
+// Discrete Fourier Transform (returns array of {re,im,freq,amp,phase})
+function dft(x){
+  const X = [];
+  const N = x.length;
+  for(let k=0;k<N;k++){
+    let re = 0;
+    let im = 0;
+    for(let n=0;n<N;n++){
+      let phi = (TWO_PI * k * n) / N;
+      re += x[n].re * Math.cos(phi) + x[n].im * Math.sin(phi);
+      im += -x[n].re * Math.sin(phi) + x[n].im * Math.cos(phi);
+    }
+    re = re / N;
+    im = im / N;
+    let freq = k;
+    let amp = Math.sqrt(re*re + im*im);
+    let phase = Math.atan2(im, re);
+    X.push({re, im, freq, amp, phase});
+  }
+  // shift negative frequencies to center (optional) - not necessary here
+  return X;
+}
+
+// ----- Image upload & simple edge sampling (optional) -----
+function modeChanged(){
+  const m = select('#mode').value();
+  if(m === 'upload'){
+    select('#imgInput').elt.click();
+  }
+}
+
+function handleImageUpload(evt){
+  const file = evt.target.files[0];
+  if(!file) return;
+  const img = new Image();
+  img.onload = () => {
+    // draw to offscreen canvas, do simple brightness sampling along rows to extract contour
+    const off = createGraphics(img.width, img.height);
+    off.image(img, 0, 0);
+    off.loadPixels();
+    // simple edge sampling: sample points along width, find highest-contrast pixel
+    let samples = [];
+    const steps = N;
+    for(let i=0;i<steps;i++){
+      const x = Math.floor(map(i,0,steps-1,0,img.width-1));
+      // find darkest/brightest along column
+      let bestY = 0;
+      let bestVal = 255;
+      for(let y=0;y<img.height;y+=2){
+        const idx = (y*img.width + x) * 4;
+        const r = off.pixels[idx], g = off.pixels[idx+1], b = off.pixels[idx+2];
+        const bright = 0.299*r + 0.587*g + 0.114*b;
+        if(bright < bestVal){ bestVal = bright; bestY = y; }
+      }
+      // map onto canvas coordinates
+      const cx = map(x, 0, img.width, 50, width-50);
+      const cy = map(bestY, 0, img.height, 50, height-150);
+      samples.push(createVector(cx, cy));
+    }
+    drawing = samples;
+    background(255);
+    // auto compute and animate
+    toggleAnim();
+  };
+  img.onerror = () => alert('Image load failed.');
+  img.src = URL.createObjectURL(file);
+}
+</script>
+</body>
+</html>
